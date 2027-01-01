@@ -66,8 +66,10 @@ async def _resolve_member_for_household(
         m = await repo.get_member_by_telegram_id(telegram_user_id)
         if m is not None and m.household_id == household_id:
             return m
+    # Only auto-select when there is a single member in the household.
+    # For multi-member households, never silently default to members[0] (the creator).
     members = await repo.get_household_members(household_id)
-    return members[0] if members else None
+    return members[0] if len(members) == 1 else None
 
 
 async def get_dashboard_context(
@@ -76,7 +78,39 @@ async def get_dashboard_context(
     x_telegram_init_data: Optional[str] = Header(default=None),
     token: Optional[str] = Query(default=None),
 ) -> DashboardContext:
-    # 1. Check Bearer token or query token
+    # 1. Always prefer cryptographically verified Telegram Mini App initData when present,
+    #    so a shared/cached URL token from another family member can never override the
+    #    active Telegram user's identity.
+    if x_telegram_init_data:
+        tg_user = verify_telegram_init_data(x_telegram_init_data)
+        if tg_user is not None:
+            uid = tg_user["user_id"]
+            expected_hash = settings.passphrase_hash
+            if expected_hash:
+                is_auth = await repo.is_user_authorized(uid, expected_hash)
+                if not is_auth:
+                    raise HTTPException(
+                        status_code=403,
+                        detail={
+                            "code": "PASSPHRASE_REQUIRED",
+                            "message": "Bot passphrase is required to unlock the dashboard.",
+                        },
+                    )
+            hh, mem, _ = await repo.ensure_context(
+                telegram_user_id=uid,
+                display_name=tg_user["display_name"],
+                chat_id=uid,
+                chat_type="private",
+            )
+            await repo.sync_recurring_expenses(hh.id)
+            return DashboardContext(
+                repo=repo,
+                household=hh,
+                member=mem,
+                telegram_user_id=uid,
+            )
+
+    # 2. Fall back to Bearer token or query token (standalone browser / PWA)
     raw_token: Optional[str] = None
     if authorization and authorization.lower().startswith("bearer "):
         raw_token = authorization[7:].strip()
@@ -102,35 +136,6 @@ async def get_dashboard_context(
                     telegram_user_id=payload.get("uid"),
                 )
 
-    # 2. Check Telegram Mini App initData header
-    if x_telegram_init_data:
-        tg_user = verify_telegram_init_data(x_telegram_init_data)
-        if tg_user is not None:
-            uid = tg_user["user_id"]
-            expected_hash = settings.passphrase_hash
-            if expected_hash:
-                is_auth = await repo.is_user_authorized(uid, expected_hash)
-                if not is_auth:
-                    raise HTTPException(
-                        status_code=403,
-                        detail={
-                            "code": "PASSPHRASE_REQUIRED",
-                            "message": "Bot passphrase is required to unlock the dashboard.",
-                        },
-                    )
-            hh, mem, _ = await repo.ensure_context(
-                telegram_user_id=uid,
-                display_name=tg_user["display_name"],
-                chat_id=uid,
-                chat_type="private",
-            )
-            return DashboardContext(
-                repo=repo,
-                household=hh,
-                member=mem,
-                telegram_user_id=uid,
-            )
-
     raise HTTPException(
         status_code=401,
         detail={
@@ -145,6 +150,11 @@ class LoginRequest(BaseModel):
     token: Optional[str] = None
     invite_code: Optional[str] = None
     passphrase: Optional[str] = None
+    member_id: Optional[int] = None
+
+
+class SelectMemberRequest(BaseModel):
+    member_id: int
 
 
 class CreateExpenseRequest(BaseModel):
@@ -377,6 +387,7 @@ def create_webapp() -> FastAPI:
             hh = await repo.get_household_by_id(payload["hh"])
             if hh is None:
                 raise HTTPException(status_code=404, detail="Household not found.")
+            members = await repo.get_household_members(hh.id)
             mem = await _resolve_member_for_household(
                 repo,
                 household_id=hh.id,
@@ -391,10 +402,15 @@ def create_webapp() -> FastAPI:
                     "invite_code": hh.invite_code,
                     "currency": hh.currency,
                 },
-                "member": {
-                    "id": mem.id if mem else None,
-                    "display_name": mem.display_name if mem else "Family Member",
-                },
+                "member": (
+                    {"id": mem.id, "display_name": mem.display_name}
+                    if mem
+                    else None
+                ),
+                "members": [
+                    {"id": m.id, "display_name": m.display_name} for m in members
+                ],
+                "needs_member_selection": mem is None and len(members) > 1,
             }
 
         # Path 3: Browser Login via Invite Code (+ Passphrase if configured)
@@ -428,7 +444,17 @@ def create_webapp() -> FastAPI:
                     detail="Please enter your Family Invite Code (run /family in the bot to view it).",
                 )
 
-        mem = await _resolve_member_for_household(repo, household_id=hh.id)
+        members = await repo.get_household_members(hh.id)
+        if body.member_id is not None:
+            mem = await repo.get_member_by_id(hh.id, body.member_id)
+            if mem is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Selected family member not found in this household.",
+                )
+        else:
+            mem = await _resolve_member_for_household(repo, household_id=hh.id)
+
         signed = create_dashboard_token(
             household_id=hh.id,
             member_id=mem.id if mem else None,
@@ -442,9 +468,38 @@ def create_webapp() -> FastAPI:
                 "invite_code": hh.invite_code,
                 "currency": hh.currency,
             },
+            "member": (
+                {"id": mem.id, "display_name": mem.display_name}
+                if mem
+                else None
+            ),
+            "members": [
+                {"id": m.id, "display_name": m.display_name} for m in members
+            ],
+            "needs_member_selection": mem is None and len(members) > 1,
+        }
+
+    @app.post("/api/auth/select-member")
+    async def select_member(
+        body: SelectMemberRequest,
+        ctx: DashboardContext = Depends(get_dashboard_context),
+    ) -> dict[str, Any]:
+        target = await ctx.repo.get_member_by_id(ctx.household.id, body.member_id)
+        if target is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Household member not found.",
+            )
+        signed = create_dashboard_token(
+            household_id=ctx.household.id,
+            member_id=target.id,
+            telegram_user_id=target.telegram_user_id,
+        )
+        return {
+            "token": signed,
             "member": {
-                "id": mem.id if mem else None,
-                "display_name": mem.display_name if mem else "Family Member",
+                "id": target.id,
+                "display_name": target.display_name,
             },
         }
 
@@ -589,8 +644,9 @@ def create_webapp() -> FastAPI:
             },
             "current_member": {
                 "id": ctx.member.id if ctx.member else None,
-                "display_name": ctx.member.display_name if ctx.member else "Member",
+                "display_name": ctx.member.display_name if ctx.member else None,
             },
+            "needs_member_selection": ctx.member is None and len(members) > 1,
             "members": [
                 {
                     "id": m.id,
@@ -699,11 +755,26 @@ def create_webapp() -> FastAPI:
         cat_by_name = {c.name.lower(): c for c in categories}
         cat_by_id = {c.id: c for c in categories}
 
-        member_id = body.member_id or (ctx.member.id if ctx.member else None)
-        if member_id is None:
+        member_id: Optional[int] = None
+        if body.member_id is not None:
+            chosen = await repo.get_member_by_id(household.id, body.member_id)
+            if chosen is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Selected family member not found in this household.",
+                )
+            member_id = chosen.id
+        elif ctx.member is not None:
+            member_id = ctx.member.id
+        else:
             members = await repo.get_household_members(household.id)
-            if members:
+            if len(members) == 1:
                 member_id = members[0].id
+            elif len(members) > 1:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Please select your family member profile before logging an expense.",
+                )
             else:
                 raise HTTPException(status_code=400, detail="No household member found.")
 

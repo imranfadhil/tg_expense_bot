@@ -944,6 +944,7 @@
           <div id="hh-name" class="brand-title">Family Ledger</div>
           <div class="brand-sub">
             <span class="live-pill"><span class="live-dot"></span> LIVE</span>
+            <button id="btn-profile-pill" type="button" onclick="openProfileModal(false)" title="Switch active profile" style="background: var(--bg-surface); border: 1px solid var(--border); color: var(--text-primary); border-radius: 999px; padding: 1px 8px; font-size: 11px; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; gap: 3px;">👤 Profile</button>
             <span id="sync-status">Synced</span>
           </div>
         </div>
@@ -1204,6 +1205,11 @@
           <input id="add-date" type="date" class="form-input" />
         </div>
 
+        <div id="add-member-group" class="form-group hidden">
+          <label class="form-label">Logged by</label>
+          <select id="add-member" class="form-select"></select>
+        </div>
+
         <button type="submit" class="btn-primary">✅ Record Expense</button>
       </form>
     </div>
@@ -1374,6 +1380,21 @@
     </div>
   </div>
 
+  <!-- MODAL: PROFILE PICKER / SWITCHER -->
+  <div id="modal-profile" class="modal-backdrop" onclick="if(event.target===this && !profileSelectionRequired)closeModal('modal-profile')">
+    <div class="modal-sheet">
+      <div class="modal-header">
+        <div id="profile-modal-title" class="modal-title">👤 Active Profile</div>
+        <button id="btn-close-profile-modal" class="icon-btn" onclick="closeModal('modal-profile')">✖️</button>
+      </div>
+      <p id="profile-modal-subtitle" style="font-size: 13px; color: var(--text-secondary); margin-bottom: 14px;">
+        Choose your family profile so expenses you log are recorded under your name.
+      </p>
+      <div id="profile-member-list" style="display: flex; flex-direction: column; gap: 8px; margin-bottom: 14px;"></div>
+      <button id="btn-sign-out" type="button" class="btn-danger" onclick="signOutDashboard()">🚪 Sign Out</button>
+    </div>
+  </div>
+
   <script>
     const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
     if (tg) {
@@ -1527,12 +1548,13 @@
       return data;
     }
 
+    let profileSelectionRequired = false;
+
     async function initApp() {
-      // If opened with a token in URL or Telegram initData, attempt seamless login
-      if (urlParams.get("token")) {
-        sessionToken = urlParams.get("token");
-        localStorage.setItem("tg_expense_dash_token", sessionToken);
-      } else if (tg && tg.initData && !sessionToken) {
+      // 1. Inside Telegram Mini App, ALWAYS authenticate using Telegram's verified
+      //    initData first so a shared/cached URL token from another family member can
+      //    never hijack the active user's profile.
+      if (tg && tg.initData) {
         try {
           const res = await apiFetch("/api/auth/login", {
             method: "POST",
@@ -1546,6 +1568,15 @@
             return;
           }
         }
+      } else if (urlParams.get("token")) {
+        sessionToken = urlParams.get("token");
+        localStorage.setItem("tg_expense_dash_token", sessionToken);
+        // Strip token from the address bar so sharing/bookmarking doesn't leak a personal token
+        try {
+          const cleanUrl = new URL(window.location.href);
+          cleanUrl.searchParams.delete("token");
+          window.history.replaceState({}, "", cleanUrl.toString());
+        } catch (e) {}
       }
 
       try {
@@ -1654,11 +1685,22 @@
 
     function renderAll(animateCharts = false) {
       if (!dashboardData) return;
-      const { household, navigation, report } = dashboardData;
+      const { household, navigation, report, current_member, needs_member_selection } = dashboardData;
       const cur = household.currency;
 
       document.getElementById("hh-name").textContent = household.name;
+      const profilePill = document.getElementById("btn-profile-pill");
+      if (profilePill) {
+        const memName = current_member && current_member.display_name
+          ? current_member.display_name
+          : "Select Profile";
+        profilePill.textContent = `👤 ${memName} ▾`;
+      }
       updateSyncTimestamp();
+
+      if (needs_member_selection && !document.getElementById("modal-profile").classList.contains("open")) {
+        openProfileModal(true);
+      }
 
       document.getElementById("month-label").textContent = navigation.month_label;
       document.getElementById("month-sub").textContent = navigation.is_current_month
@@ -2132,7 +2174,85 @@
 
     let activeDetailCategoryId = null;
 
+    function openProfileModal(required = false) {
+      if (!dashboardData) return;
+      profileSelectionRequired = !!required;
+      const titleEl = document.getElementById("profile-modal-title");
+      const subEl = document.getElementById("profile-modal-subtitle");
+      const closeBtn = document.getElementById("btn-close-profile-modal");
+      const signOutBtn = document.getElementById("btn-sign-out");
+      const listEl = document.getElementById("profile-member-list");
+
+      const members = dashboardData.members || [];
+      const activeId = dashboardData.current_member ? dashboardData.current_member.id : null;
+      const isTgMiniApp = !!(tg && tg.initData);
+
+      titleEl.textContent = required ? "👋 Who's using the dashboard?" : "👤 Active Profile";
+      subEl.textContent = required
+        ? "Select your name below so expenses you log are recorded under your profile."
+        : (isTgMiniApp
+            ? "You are signed in via Telegram. You can still pick who logged an expense when adding one."
+            : "Tap your name to switch active profile on this device.");
+      closeBtn.classList.toggle("hidden", required);
+      signOutBtn.classList.toggle("hidden", required || isTgMiniApp);
+
+      listEl.innerHTML = members.map(m => {
+        const isActive = m.id === activeId;
+        const activeStyle = isActive
+          ? "border-color: var(--accent); background: rgba(56, 189, 248, 0.12);"
+          : "";
+        return `
+          <button type="button" class="icon-btn"
+            style="width: 100%; justify-content: space-between; padding: 12px 14px; font-size: 14px; ${activeStyle}"
+            onclick="selectActiveMember(${m.id})">
+            <span>👤 ${escapeHtml(m.display_name)}</span>
+            <span style="font-size: 12px; color: var(--accent);">${isActive ? "✅ Active" : "Select"}</span>
+          </button>
+        `;
+      }).join("");
+
+      document.getElementById("modal-profile").classList.add("open");
+    }
+
+    async function selectActiveMember(memberId) {
+      if (tg && tg.initData) {
+        closeModal("modal-profile", true);
+        return;
+      }
+      try {
+        const res = await apiFetch("/api/auth/select-member", {
+          method: "POST",
+          body: JSON.stringify({ member_id: memberId })
+        });
+        sessionToken = res.token;
+        localStorage.setItem("tg_expense_dash_token", sessionToken);
+        profileSelectionRequired = false;
+        closeModal("modal-profile", true);
+        haptic("medium");
+        showToast(`👤 Switched to ${res.member.display_name}`);
+        await refreshDashboard(false);
+      } catch (err) {
+        showToast(`❌ ${err.message}`);
+      }
+    }
+
+    function signOutDashboard() {
+      sessionToken = "";
+      localStorage.removeItem("tg_expense_dash_token");
+      dashboardData = null;
+      lastDataSnapshot = null;
+      hasRenderedOnce = false;
+      profileSelectionRequired = false;
+      closeModal("modal-profile", true);
+      showAuthScreen(false);
+      showToast("🚪 Signed out");
+    }
+
     function openAddModal(defaultRecurring = false, presetCategoryId = null) {
+      if (dashboardData && dashboardData.needs_member_selection) {
+        openProfileModal(true);
+        return;
+      }
       haptic("medium");
       document.getElementById("add-amount").value = "";
       document.getElementById("add-desc").value = "";
@@ -2142,6 +2262,18 @@
       addDateEl.max = todayLocalISO();
       if (presetCategoryId !== null && presetCategoryId !== undefined) {
         document.getElementById("add-category").value = String(presetCategoryId);
+      }
+      const memberGroup = document.getElementById("add-member-group");
+      const memberSelect = document.getElementById("add-member");
+      const members = (dashboardData && dashboardData.members) || [];
+      if (memberGroup && memberSelect && members.length > 1) {
+        const activeId = dashboardData.current_member ? dashboardData.current_member.id : null;
+        memberSelect.innerHTML = members.map(m =>
+          `<option value="${m.id}" ${m.id === activeId ? "selected" : ""}>${escapeHtml(m.display_name)}</option>`
+        ).join("");
+        memberGroup.classList.remove("hidden");
+      } else if (memberGroup) {
+        memberGroup.classList.add("hidden");
       }
       document.getElementById("add-toggle-once").classList.toggle("active", defaultRecurring);
       document.getElementById("add-toggle-rec").classList.toggle("active", defaultRecurring);
@@ -2311,11 +2443,21 @@
     async function submitAddExpense(e) {
       e.preventDefault();
       try {
+        const memberGroup = document.getElementById("add-member-group");
+        const memberSelect = document.getElementById("add-member");
+        const selectedMemberId = (memberGroup && !memberGroup.classList.contains("hidden") && memberSelect && memberSelect.value)
+          ? parseInt(memberSelect.value, 10)
+          : null;
+
         let payload = {};
         if (addMode === "quick") {
           const qt = document.getElementById("add-quick-text").value.trim();
           if (!qt) return;
-          payload = { quick_text: qt };
+          payload = {
+            quick_text: qt,
+            spent_date: document.getElementById("add-date").value || null,
+            member_id: selectedMemberId,
+          };
         } else {
           const amt = parseFloat(document.getElementById("add-amount").value);
           if (!amt || amt <= 0) {
@@ -2329,6 +2471,7 @@
             is_once_off: document.getElementById("add-toggle-once").classList.contains("active"),
             is_recurring: document.getElementById("add-toggle-rec").classList.contains("active"),
             spent_date: document.getElementById("add-date").value || null,
+            member_id: selectedMemberId,
           };
         }
         await apiFetch("/api/expenses", {
@@ -2550,13 +2693,18 @@
 
     async function copyPwaLaunchLink() {
       const url = new URL(window.location.origin + "/");
-      if (sessionToken) {
+      const activeName = dashboardData && dashboardData.current_member && dashboardData.current_member.display_name;
+      if (sessionToken && activeName) {
         url.searchParams.set("token", sessionToken);
       }
       try {
         await navigator.clipboard.writeText(url.toString());
         haptic("medium");
-        showToast("🔗 Direct app link copied!");
+        showToast(
+          activeName
+            ? `🔗 Personal app link copied (${activeName}) — don't share with other members`
+            : "🔗 Dashboard link copied!"
+        );
       } catch (err) {
         showToast("⚠️ Could not copy automatically — copy URL from address bar");
       }

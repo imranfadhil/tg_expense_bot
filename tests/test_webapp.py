@@ -420,3 +420,127 @@ async def test_webapp_passphrase_unlock_flow(db_session, monkeypatch):
         assert r_dash.json()["current_member"]["display_name"] == "Sara"
         assert token
 
+
+@pytest.mark.asyncio
+async def test_multi_member_profile_isolation_and_selection(db_session, monkeypatch):
+    monkeypatch.setattr(settings, "bot_token", "123456:TEST_BOT_TOKEN")
+    monkeypatch.setattr(settings, "bot_passphrase", "family-pin-123")
+
+    repo = ExpenseRepo(db_session)
+    # Create a two-member household: Imran (creator) + Aisha (family member)
+    hh, imran, _ = await repo.ensure_context(
+        telegram_user_id=1001,
+        display_name="Imran",
+        chat_id=1001,
+        chat_type="private",
+    )
+    await repo.join_household_by_code(
+        telegram_user_id=2002,
+        display_name="Aisha",
+        invite_code=hh.invite_code,
+    )
+    aisha = await repo.get_member_by_telegram_id(2002)
+    assert aisha is not None
+    await repo.authorize_user(1001, settings.passphrase_hash)
+    await repo.authorize_user(2002, settings.passphrase_hash)
+
+    app = create_webapp()
+
+    async def override_get_repo():
+        yield repo
+
+    app.dependency_overrides[get_repo] = override_get_repo
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://testserver"
+    ) as client:
+        # 1. Even if Aisha sends Imran's Bearer token alongside her Telegram initData,
+        #    her verified Telegram initData must win so records are under Aisha's name.
+        imran_token = create_dashboard_token(
+            household_id=hh.id,
+            member_id=imran.id,
+            telegram_user_id=imran.telegram_user_id,
+        )
+        aisha_init_data = _make_telegram_init_data(
+            user_id=2002,
+            first_name="Aisha",
+            bot_token="123456:TEST_BOT_TOKEN",
+        )
+        r_dash_tg = await client.get(
+            "/api/dashboard",
+            headers={
+                "Authorization": f"Bearer {imran_token}",
+                "X-Telegram-Init-Data": aisha_init_data,
+            },
+        )
+        assert r_dash_tg.status_code == 200
+        assert r_dash_tg.json()["current_member"]["id"] == aisha.id
+        assert r_dash_tg.json()["current_member"]["display_name"] == "Aisha"
+
+        # 2. Browser login via Invite Code + Passphrase on a multi-member household
+        #    must NOT silently log into Imran (members[0]); it must request selection.
+        r_login = await client.post(
+            "/api/auth/login",
+            json={"invite_code": hh.invite_code, "passphrase": "family-pin-123"},
+        )
+        assert r_login.status_code == 200
+        login_data = r_login.json()
+        assert login_data["needs_member_selection"] is True
+        assert login_data["member"] is None
+        shared_token = login_data["token"]
+
+        # Dashboard with unselected household token reports needs_member_selection
+        r_dash_unselected = await client.get(
+            "/api/dashboard",
+            headers={"Authorization": f"Bearer {shared_token}"},
+        )
+        assert r_dash_unselected.status_code == 200
+        assert r_dash_unselected.json()["needs_member_selection"] is True
+        assert r_dash_unselected.json()["current_member"]["id"] is None
+
+        # Logging an expense without selecting a profile is rejected instead of
+        # silently attributing to Imran (members[0])
+        r_exp_fail = await client.post(
+            "/api/expenses",
+            headers={"Authorization": f"Bearer {shared_token}"},
+            json={"amount": 15.0, "description": "Coffee"},
+        )
+        assert r_exp_fail.status_code == 400
+
+        # 3. Family member selects their own profile (Aisha) via /api/auth/select-member
+        r_sel = await client.post(
+            "/api/auth/select-member",
+            headers={"Authorization": f"Bearer {shared_token}"},
+            json={"member_id": aisha.id},
+        )
+        assert r_sel.status_code == 200
+        aisha_browser_token = r_sel.json()["token"]
+        assert r_sel.json()["member"]["display_name"] == "Aisha"
+
+        # Now logging an expense records it under Aisha's name
+        r_exp_ok = await client.post(
+            "/api/expenses",
+            headers={"Authorization": f"Bearer {aisha_browser_token}"},
+            json={"amount": 22.50, "description": "Groceries"},
+        )
+        assert r_exp_ok.status_code == 200
+        assert r_exp_ok.json()["expense"]["member_id"] == aisha.id
+        assert r_exp_ok.json()["expense"]["member_name"] == "Aisha"
+
+        # 4. Group-chat household-scoped token (mem=None, uid=None) also requires
+        #    profile selection rather than logging into Imran's profile
+        group_token = create_dashboard_token(
+            household_id=hh.id,
+            member_id=None,
+            telegram_user_id=None,
+        )
+        r_group_dash = await client.get(
+            "/api/dashboard",
+            headers={"Authorization": f"Bearer {group_token}"},
+        )
+        assert r_group_dash.status_code == 200
+        assert r_group_dash.json()["needs_member_selection"] is True
+        assert r_group_dash.json()["current_member"]["id"] is None
+
+

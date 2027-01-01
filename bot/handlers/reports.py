@@ -123,13 +123,16 @@ async def cmd_dashboard(
     member: Member | None = None,
 ) -> None:
     year, month = _parse_year_month(command.args if command else None)
+    is_private = bool(message.chat and message.chat.type == "private")
+    # In group chats, never embed the command sender's member_id/uid into a shared
+    # URL button — otherwise other family members clicking the button get logged into
+    # the sender's profile.
     dash_url, token = await _build_signed_dashboard_url(
         household=household,
-        member=member,
+        member=member if is_private else None,
         year=year,
         month=month,
     )
-    is_private = bool(message.chat and message.chat.type == "private")
     local_url = f"http://localhost:{settings.webapp_port}/?token={token}&year={year}&month={month}"
 
     if dash_url:
@@ -170,8 +173,10 @@ async def cmd_report(
 ) -> None:
     year, month = _parse_year_month(command.args)
     text = await _render_monthly_report(repo, household, year, month)
-    dash_url, _ = await _build_signed_dashboard_url(household, member, year, month)
     is_private = bool(message.chat and message.chat.type == "private")
+    dash_url, _ = await _build_signed_dashboard_url(
+        household, member if is_private else None, year, month
+    )
     await message.answer(
         text,
         parse_mode="HTML",
@@ -191,8 +196,10 @@ async def cmd_compare(
 ) -> None:
     year, month = _parse_year_month(command.args)
     text = await _render_comparison_report(repo, household, year, month)
-    dash_url, _ = await _build_signed_dashboard_url(household, member, year, month)
     is_private = bool(message.chat and message.chat.type == "private")
+    dash_url, _ = await _build_signed_dashboard_url(
+        household, member if is_private else None, year, month
+    )
     await message.answer(
         text,
         parse_mode="HTML",
@@ -215,8 +222,10 @@ async def cb_report_month(
     parts = callback.data.split(":")
     year, month = int(parts[1]), int(parts[2])
     text = await _render_monthly_report(repo, household, year, month)
-    dash_url, _ = await _build_signed_dashboard_url(household, member, year, month)
     is_private = bool(callback.message.chat and callback.message.chat.type == "private")
+    dash_url, _ = await _build_signed_dashboard_url(
+        household, member if is_private else None, year, month
+    )
     await callback.message.edit_text(
         text,
         parse_mode="HTML",
@@ -240,8 +249,10 @@ async def cb_report_compare(
     parts = callback.data.split(":")
     year, month = int(parts[1]), int(parts[2])
     text = await _render_comparison_report(repo, household, year, month)
-    dash_url, _ = await _build_signed_dashboard_url(household, member, year, month)
     is_private = bool(callback.message.chat and callback.message.chat.type == "private")
+    dash_url, _ = await _build_signed_dashboard_url(
+        household, member if is_private else None, year, month
+    )
     await callback.message.edit_text(
         text,
         parse_mode="HTML",
