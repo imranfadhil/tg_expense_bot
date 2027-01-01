@@ -7,7 +7,7 @@ REM  Uses pg_dump inside the running tg_expense_db container to take a
 REM  consistent MVCC snapshot without locking tables or stopping the bot.
 REM
 REM  Usage:
-REM    backup.bat                 Download timestamped SQL dump to ..\backups\
+REM    backup.bat                 Download timestamped SQL dump to ..\..\backups\
 REM    backup.bat --to-local-db   Also restore dump into local tg_expense_db container
 REM ===================================================================
 
@@ -50,7 +50,7 @@ set "SSH_OPTS=-o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 -i "%KEY_
 
 REM -- Generate local timestamp (YYYYMMDD_HHMMSS) ---------------------
 for /f %%t in ('powershell -NoProfile -Command "Get-Date -Format 'yyyyMMdd_HHmmss'"') do set TIMESTAMP=%%t
-set "BACKUP_DIR=%DEPLOY_DIR%\..\backups"
+set "BACKUP_DIR=%DEPLOY_DIR%\..\..\backups"
 if not exist "%BACKUP_DIR%" mkdir "%BACKUP_DIR%"
 
 set "BACKUP_FILE=%BACKUP_DIR%\expense_%TIMESTAMP%.sql"

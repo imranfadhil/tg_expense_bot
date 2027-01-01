@@ -21,22 +21,22 @@ if not exist "config.bat" (
 )
 call config.bat
 
-REM Fallback: if BOT_TOKEN or BOT_PASSPHRASE is not set in config.bat, try reading from ..\.env
-if exist "%DEPLOY_DIR%\..\.env" (
-    for /f "usebackq tokens=1,* delims==" %%a in ("%DEPLOY_DIR%\..\.env") do (
+REM Fallback: if BOT_TOKEN or BOT_PASSPHRASE is not set in config.bat, try reading from ..\..\.env
+if exist "%DEPLOY_DIR%\..\..\.env" (
+    for /f "usebackq tokens=1,* delims==" %%a in ("%DEPLOY_DIR%\..\..\.env") do (
         if "%BOT_TOKEN%"=="" if /i "%%a"=="BOT_TOKEN" set BOT_TOKEN=%%b
         if "%BOT_PASSPHRASE%"=="" if /i "%%a"=="BOT_PASSPHRASE" set BOT_PASSPHRASE=%%b
     )
 )
 
 if "%BOT_TOKEN%"=="" (
-    echo [ERROR] BOT_TOKEN is not set in deploy\config.bat or .env.
-    echo         Paste your @BotFather token into deploy\config.bat ^(set BOT_TOKEN=...^) and re-run.
+    echo [ERROR] BOT_TOKEN is not set in deploy\windows\config.bat or .env.
+    echo         Paste your @BotFather token into deploy\windows\config.bat ^(set BOT_TOKEN=...^) and re-run.
     exit /b 1
 )
 if "%BOT_TOKEN%"=="1234567890:AAH_your_telegram_bot_token_here" (
     echo [ERROR] BOT_TOKEN is still set to the example placeholder.
-    echo         Paste your real @BotFather token into deploy\config.bat and re-run.
+    echo         Paste your real @BotFather token into deploy\windows\config.bat and re-run.
     exit /b 1
 )
 
@@ -72,7 +72,7 @@ set SSH_RETRIES=5
 
 REM -- Package code (exclude .venv, .git, tests, deploy, .env) --------
 echo [1/5] Packaging project...
-cd /d "%~dp0.."
+cd /d "%~dp0..\.."
 if exist "%TEMP%\%PROJECT_NAME%.tar" del "%TEMP%\%PROJECT_NAME%.tar"
 tar -cf "%TEMP%\%PROJECT_NAME%.tar" ^
     --exclude=".venv" ^
@@ -123,7 +123,7 @@ if %ERRORLEVEL% neq 0 (
 )
 
 set "ENV_TMP=%TEMP%\%PROJECT_NAME%-configure-env.sh"
-powershell -NoProfile -Command "(Get-Content -Raw '%DEPLOY_DIR%\configure-env.sh') -replace [char]13, '' | Set-Content -NoNewline '%ENV_TMP%' -Encoding ascii"
+powershell -NoProfile -Command "(Get-Content -Raw '%DEPLOY_DIR%\..\configure-env.sh') -replace [char]13, '' | Set-Content -NoNewline '%ENV_TMP%' -Encoding ascii"
 if not exist "%ENV_TMP%" (
     echo [ERROR] Could not prepare configure-env.sh.
     exit /b 1

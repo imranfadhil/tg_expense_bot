@@ -14,7 +14,7 @@ set DEPLOY_DIR=%CD%
 if not exist "config.bat" (
   echo [deploy] config.bat not found - copying from config.example.bat
   copy /y "%DEPLOY_DIR%\config.example.bat" "%DEPLOY_DIR%\config.bat" >nul
-  echo [deploy] Please set BOT_TOKEN in deploy\config.bat ^(or root .env^), then re-run deploy.bat.
+  echo [deploy] Please set BOT_TOKEN in deploy\windows\config.bat ^(or root .env^), then re-run deploy.bat.
   exit /b 1
 )
 call config.bat

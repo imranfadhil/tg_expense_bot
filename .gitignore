@@ -10,7 +10,8 @@ ENV/
 
 # Environment variables
 .env
-deploy/config.bat
+deploy/windows/config.bat
+deploy/linux/config.sh
 
 # Database / local data & backups
 postgres_data/
